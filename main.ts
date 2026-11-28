@@ -1,22 +1,44 @@
-// ROAST OR RUN! — entrypoint for turkey-run-game-01 (make.fun).
-// Node 22, stdlib only. Copies game/ + screenshots/ to the output dir and
-// writes /output/dossier.json via the vendored make.fun game library.
-import { cpSync, mkdirSync, writeFileSync } from 'node:fs';
+// ROAST OR RUN! — the hand-in program (Node 22, standard library only). The game
+// is this directory's game/ folder, plain static files a desktop browser loads
+// offline (game/index.html, no library and no network request), and the program
+// hands it in: it copies game/ and screenshots/ from beside this file to
+// /output and writes /output/dossier.json, the summary the judge reads, with
+// the vendored make.fun library.
+//
+// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
+//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+
+import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 
-const out = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-mkdirSync(join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-cpSync('game', join(out, 'game'), { recursive: true });
-cpSync('screenshots', join(out, 'screenshots'), { recursive: true });
+const here = fileURLToPath(new URL('.', import.meta.url));
+const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const dossier = buildDossier(out, {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
-  game_max_files: 993,
-  game_max_bytes: 50331648,
-  game_path_max_bytes: 1000,
-});
-writeFileSync(join(out, 'dossier.json'), dossier);
-console.log('wrote', join(out, 'dossier.json'), dossier.length, 'bytes');
+/** Copy a folder beside this file into /output when it is there. */
+function copyFolder(name) {
+  const source = join(here, name);
+  if (!existsSync(source)) return;
+  cpSync(source, join(out, name), { recursive: true });
+}
+
+mkdirSync(out, { recursive: true });
+copyFolder('game');
+mkdirSync(join(out, 'screenshots'), { recursive: true });
+copyFolder('screenshots');
+
+// The scorer's own caps (the game bounties' gate.json): only text_max_bytes
+// shapes the bytes; the others refuse an entry the scorer would refuse (more
+// than 4 screenshots or one over 256 KiB; more than 993 files in game/ or
+// 48 MiB of game files, in all, or a path under game/ over 1000 bytes).
+writeFileSync(
+  join(out, 'dossier.json'),
+  buildDossier(out, {
+    text_max_bytes: 163840,
+    screenshots: { max: 4, max_bytes: 262144 },
+    game_max_files: 993,
+    game_max_bytes: 50331648,
+    game_path_max_bytes: 1000,
+  }),
+);
