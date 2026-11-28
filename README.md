@@ -1,8 +1,8 @@
 # ROAST OR RUN!
 
-[![make.fun](https://make.fun/badge/turkey-run-game-01.svg)](https://make.fun/bounty/turkey-run-game-01)
-[![rank](https://make.fun/badge/turkey-run-game-01/mrpseudonym404/entry-turkey-game-20261128/rank.svg)](https://make.fun/bounty/turkey-run-game-01)
-[![reward](https://make.fun/badge/turkey-run-game-01/mrpseudonym404/entry-turkey-game-20261128/reward.svg)](https://make.fun/bounty/turkey-run-game-01)
+[![make.fun · turkey-run-game-01](https://make.fun/badge/turkey-run-game-01.svg)](https://make.fun/bounty/turkey-run-game-01?utm_source=github&utm_medium=readme&utm_campaign=turkey-run-game-01)
+[![rank](https://make.fun/badge/turkey-run-game-01/mrpseudonym404/makefun-turkey-game-20261128/rank.svg)](https://make.fun/bounty/turkey-run-game-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=turkey-run-game-01)
+[![reward](https://make.fun/badge/turkey-run-game-01/mrpseudonym404/makefun-turkey-game-20261128/reward.svg)](https://make.fun/bounty/turkey-run-game-01?utm_source=github&utm_medium=readme&utm_campaign=turkey-run-game-01)
 
 **Kabur atau jadi makan malam.** Kalkun lari tanpa henti di 3 jalur, dikejar petani yang jaraknya adalah nyawa. Hindari oven, pisau carving, labu menggelinding, saus gravy, dan anjing penjaga — sambil mengumpulkan jagung.
 
