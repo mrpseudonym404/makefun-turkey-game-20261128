@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>ROAST OR RUN! — Kabur atau Jadi Makan Malam</title>
+<style>
+  html,body{margin:0;padding:0;background:#1F130B;height:100%;overflow:hidden}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  canvas{display:block;background:#FF9E3D;touch-action:none;
+    width:min(100vw,177.78vh);height:min(100vh,56.25vw);
+    image-rendering:auto;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="600"></canvas></div>
+<script>
+"use strict";
+/* ROAST OR RUN! — kalkun kabur dari petani. 3 jalur, dash, dan pura-pura panggang.
+   Dibangun untuk turkey-run-game-01 (make.fun). Satu file, tanpa aset luar. */
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 960, H = 600;
+const LANES = [190, 300, 410];           // y tengah tiap jalur
+const PX = 205;                           // x kalkun (tetap; dunia bergerak)
+const GROUND_Y = 470;
+
+/* ---------- state ---------- */
+let state = 'title';                      // title | playing | over
+let t = 0, dist = 0, score = 0, best = +(localStorage.getItem('roastorrun_best') || 0);
+let speed = 260, elapsed = 0;
+let combo = 1, comboTimer = 0, comboChain = 0;
+let farmerGap = 170;                      // px antara petani dan kalkun; 0 = ketangkap
+let farmer = { x: 35, lunge: 0, lungeT: 0, warn: 0, nextLunge: 12, passed: false };
+let player = { lane: 1, y: LANES[1], vy: 0, dash: 0, dashCD: 0, lying: false, lieT: 0,
+               invuln: 0, shield: false, slowmo: 0, magnet: 0, turbo: 0, squash: 0 };
+let obstacles = [], corns = [], powers = [], parts = [], floats = [];
+let spawnT = 0, cornT = 0, powerT = 12, shake = 0, flash = 0;
+let escaped = false, escapeShown = false, muted = false, paused = false;
+let slowmoT = 0, speedLines = false;
+let keys = {};
+
+/* ---------- audio (WebAudio, tanpa file) ---------- */
+let AC = null;
+function audio() { if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; } } return AC; }
+function beep(f0, f1, dur, type, vol) {
+  if (muted) return; const ac = audio(); if (!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type || 'sine'; o.frequency.setValueAtTime(f0, ac.currentTime);
+  o.frequency.exponentialRampToValueAtTime(Math.max(1, f1), ac.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.12, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+  o.connect(g); g.connect(ac.destination); o.start(); o.stop(ac.currentTime + dur);
+}
+function sfx(name) {
+  if (name === 'dash') beep(300, 650, 0.16, 'sine', 0.14);
+  else if (name === 'corn') { beep(880, 880, 0.07, 'square', 0.07); setTimeout(() => beep(1320, 1320, 0.09, 'square', 0.07), 60); }
+  else if (name === 'hit') { beep(160, 50, 0.25, 'sawtooth', 0.18); beep(500, 200, 0.3, 'square', 0.08); }
+  else if (name === 'near') beep(900, 300, 0.12, 'sine', 0.06);
+  else if (name === 'lie') beep(400, 180, 0.2, 'triangle', 0.1);
+  else if (name === 'win') { [523, 659, 784].forEach((f, i) => setTimeout(() => beep(f, f, 0.18, 'triangle', 0.12), i * 130)); }
+  else if (name === 'over') { [392, 330, 262].forEach((f, i) => setTimeout(() => beep(f, f, 0.25, 'triangle', 0.12), i * 160)); }
+  else if (name === 'power') { beep(660, 990, 0.15, 'sine', 0.1); setTimeout(() => beep(990, 1320, 0.15, 'sine', 0.1), 90); }
+}
+/* musik banjo-ish: loop pentatonik pelan */
+let musicT = 0; const PENTA = [262, 294, 330, 392, 440, 523, 587, 659];
+function music(dt) {
+  if (muted || state !== 'playing') return;
+  musicT += dt;
+  if (musicT > 0.42) { musicT = 0; beep(PENTA[(Math.random() * PENTA.length) | 0], PENTA[(Math.random() * PENTA.length) | 0], 0.3, 'triangle', 0.03); }
+}
+
+/* ---------- helpers ---------- */
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function rand(a, b) { return a + Math.random() * (b - a); }
+function rint(a, b) { return Math.floor(rand(a, b + 1)); }
+function laneY(i) { return LANES[i]; }
+function addFloat(x, y, txt, col) { floats.push({ x, y, txt, col: col || '#FFC93C', life: 1 }); }
+function burst(x, y, col, n, spd) {
+  for (let i = 0; i < (n || 10); i++) parts.push({ x, y, vx: rand(-spd || 120, spd || 120), vy: rand(-160, 20), life: rand(0.4, 0.9), col: col || '#FFF', r: rand(2, 5) });
+}
+function addScore(n, x, y) {
+  const v = Math.round(n * combo);
+  score += v;
+  if (x !== undefined) addFloat(x, y, '+' + v, '#FFC93C');
+}
+
+/* ---------- reset / start ---------- */
+function reset() {
+  t = 0; dist = 0; score = 0; elapsed = 0; speed = 260;
+  combo = 1; comboTimer = 0; comboChain = 0; farmerGap = 170;
+  farmer = { x: 35, lunge: 0, lungeT: 0, warn: 0, nextLunge: 12, passed: false };
+  player = { lane: 1, y: LANES[1], vy: 0, dash: 0, dashCD: 0, lying: false, lieT: 0,
+             invuln: 0, shield: false, slowmo: 0, magnet: 0, turbo: 0, squash: 0 };
+  obstacles = []; corns = []; powers = []; parts = []; floats = [];
+  spawnT = 0; cornT = 0; powerT = 12; shake = 0; flash = 0;
+  escaped = false; escapeShown = false; paused = false; slowmoT = 0;
+}
+function startGame() { reset(); state = 'playing'; audio(); }
+function gameOver(caught) {
+  state = 'over';
+  if (score > best) { best = score; localStorage.setItem('roastorrun_best', String(best)); }
+  sfx(caught ? 'over' : 'win');
+  if (caught) burst(PX, player.y, '#8B4513', 26, 200);
+}
+
+/* ---------- input ---------- */
+function doDash() {
+  if (state !== 'playing' || paused) return;
+  if (player.dashCD > 0 && player.turbo <= 0) return;
+  if (player.lying) return;
+  player.dash = 0.35; player.dashCD = player.turbo > 0 ? 0 : 1.2;
+  player.squash = 1; sfx('dash');
+  burst(PX - 20, player.y + 25, '#D9C7A7', 6, 90);
+}
+function laneUp() { if (state === 'playing' && !paused && !player.lying) { player.lane = Math.max(0, player.lane - 1); player.squash = 1; } }
+function laneDown() { if (state === 'playing' && !paused && !player.lying) { player.lane = Math.min(2, player.lane + 1); player.squash = 1; } }
+function lieStart() {
+  if (state !== 'playing' || paused || player.lying || player.dash > 0) return;
+  player.lying = true; player.lieT = 0; sfx('lie');
+}
+function lieEnd() { if (player.lying) { player.lying = false; } }
+let touchY0 = 0, touchT0 = 0, touchHeld = false;
+let downT0 = 0, downLied = false, downTimer = 0;
+window.addEventListener('keydown', (e) => {
+  if (e.repeat) return;
+  const k = e.key;
+  if (k === 'ArrowUp' || k === 'w' || k === 'W') { laneUp(); e.preventDefault(); }
+  else if (k === 'ArrowDown' || k === 's' || k === 'S') {
+    /* ketuk = turun jalur, tahan >250 mdtk = pura-pura panggang */
+    downT0 = performance.now(); downLied = false;
+    downTimer = setTimeout(() => { if (keys['ArrowDown'] || keys['s'] || keys['S']) { lieStart(); downLied = true; } }, 250);
+    e.preventDefault();
+  }
+  else if (k === ' ' || k === 'Enter') {
+    if (state === 'title') startGame();
+    else if (state === 'over') startGame();
+    else doDash();
+    e.preventDefault();
+  }
+  else if (k === 'p' || k === 'P') { if (state === 'playing') paused = !paused; }
+  else if (k === 'm' || k === 'M') muted = !muted;
+  else if (k === 'r' || k === 'R') { if (state !== 'title') startGame(); }
+  keys[k] = true;
+});
+window.addEventListener('keyup', (e) => {
+  keys[e.key] = false;
+  if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') {
+    clearTimeout(downTimer);
+    if (!downLied && performance.now() - downT0 < 250) laneDown();
+    else lieEnd();
+  }
+});
+cv.addEventListener('mousedown', (e) => {
+  if (state === 'title' || state === 'over') { startGame(); return; }
+  doDash();
+});
+cv.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  const tc = e.changedTouches[0]; touchY0 = tc.clientY; touchT0 = performance.now(); touchHeld = false;
+  setTimeout(() => { if (touchT0 && performance.now() - touchT0 > 300 && state === 'playing') { touchHeld = true; lieStart(); } }, 300);
+}, { passive: false });
+cv.addEventListener('touchend', (e) => {
+  e.preventDefault();
+  const tc = e.changedTouches[0], dy = tc.clientY - touchY0, dt = performance.now() - touchT0;
+  if (touchHeld) { lieEnd(); touchHeld = false; }
+  else if (Math.abs(dy) > 40) { dy < 0 ? laneUp() : laneDown(); }
+  else if (dt < 250) { if (state === 'title' || state === 'over') startGame(); else doDash(); }
+  touchT0 = 0;
+}, { passive: false });
+
+/* ---------- spawning ---------- */
+function spawnObstacle() {
+  const r = Math.random();
+  const lane = rint(0, 2);
+  const x = W + 60;
+  if (elapsed < 15) {
+    // awal: oven atau pisau saja, pola tunggal
+    if (Math.random() < 0.5) obstacles.push({ kind: 'oven', lane, x, w: 70, h: 210, passed: false, flame: 0, flameT: rand(1.5, 3) });
+    else obstacles.push({ kind: 'knife', lane, x, w: 64, h: 26, passed: false, vy: 0, spin: 0 });
+  } else if (elapsed < 30) {
+    const k = Math.random();
+    if (k < 0.35) obstacles.push({ kind: 'oven', lane, x, w: 70, h: 210, passed: false, flame: 0, flameT: rand(1.5, 3) });
+    else if (k < 0.65) obstacles.push({ kind: 'knife', lane, x, w: 64, h: 26, passed: false, vy: 0, spin: 0 });
+    else if (k < 0.85) obstacles.push({ kind: 'pumpkin', lane, x, w: 52, h: 52, passed: false, vy: 0, dir: Math.random() < 0.5 ? 1 : -1, roll: 0 });
+    else obstacles.push({ kind: 'oven', lane: (lane + 1) % 3, x: x + 90, w: 70, h: 210, passed: false, flame: 0, flameT: rand(1.5, 3) });
+  } else {
+    const k = Math.random();
+    if (k < 0.28) obstacles.push({ kind: 'oven', lane, x, w: 70, h: 210, passed: false, flame: 0, flameT: rand(1.2, 2.5) });
+    else if (k < 0.5) obstacles.push({ kind: 'knife', lane, x, w: 64, h: 26, passed: false, vy: 0, spin: 0, zig: elapsed > 30 });
+    else if (k < 0.66) obstacles.push({ kind: 'pumpkin', lane, x, w: 52, h: 52, passed: false, vy: 0, dir: Math.random() < 0.5 ? 1 : -1, roll: 0 });
+    else if (k < 0.8) obstacles.push({ kind: 'gravy', lane, x, w: 110, h: 30, passed: false });
+    else if (k < 0.92) obstacles.push({ kind: 'dog', lane, x, w: 84, h: 54, passed: false, phase: 0, turnT: 0 });
+    else obstacles.push({ kind: 'knife', lane, x, w: 64, h: 26, passed: false, vy: 0, spin: 0, zig: true });
+  }
+}
+function spawnCorn() {
+  const lane = rint(0, 2), n = rint(3, 5), x0 = W + 40;
+  for (let i = 0; i < n; i++) corns.push({ lane, x: x0 + i * 46, got: false });
+}
+function spawnPower() {
+  const kinds = ['feather', 'cranberry', 'helmet', 'magnet'];
+  powers.push({ kind: kinds[rint(0, 3)], lane: rint(0, 2), x: W + 40, got: false });
+}
+
+/* ---------- update ---------- */
+function hitPlayer() {
+  if (player.invuln > 0 || player.dash > 0) return;
+  if (player.shield) { player.shield = false; player.invuln = 1.2; addFloat(PX, player.y - 50, 'SHIELD!', '#7FD4FF'); burst(PX, player.y, '#7FD4FF', 14, 160); sfx('hit'); return; }
+  farmerGap *= 0.75;                       // petani maju 25%
+  combo = 1; comboChain = 0; comboTimer = 0;
+  player.invuln = 1.4; shake = 8; flash = 0.35;
+  burst(PX, player.y, '#8B4513', 16, 180); burst(PX, player.y, '#E94F2A', 8, 140);
+  sfx('hit');
+  if (farmerGap <= 12) { farmerGap = 0; gameOver(true); }
+}
+function update(dt) {
+  if (state !== 'playing' || paused) return;
+  t += dt; elapsed += dt;
+  const slow = player.slowmo > 0 ? 0.5 : 1;
+  const effDt = dt * slow;
+  /* kecepatan + ramp per 15 dtk */
+  const stage = Math.min(5, Math.floor(elapsed / 15));
+  speed = 260 * (1 + stage * 0.15 + Math.max(0, elapsed - 60) * 0.0012);
+  if (player.dash > 0) speed += 260;
+  const move = speed * effDt;
+  dist += move / 10;                        // 10 px = 1 m kira-kira
+  if (Math.floor(dist) % 10 === 0 && Math.floor((dist - move / 10)) % 10 !== 0) addScore(10);
+  /* lolos 1000 m -> endless */
+  if (!escaped && dist >= 1000) { escaped = true; addScore(500, PX, player.y - 60); addFloat(PX, player.y - 90, 'LOLOS! ENDLESS MODE', '#7CFC00'); sfx('win'); }
+  /* timer pemain */
+  player.dash = Math.max(0, player.dash - dt);
+  player.dashCD = Math.max(0, player.dashCD - dt);
+  player.invuln = Math.max(0, player.invuln - dt);
+  player.slowmo = Math.max(0, player.slowmo - dt);
+  player.magnet = Math.max(0, player.magnet - dt);
+  player.turbo = Math.max(0, player.turbo - dt);
+  player.squash = Math.max(0, player.squash - dt * 4);
+  if (comboTimer > 0) { comboTimer -= dt; if (comboTimer <= 0) { combo = 1; comboChain = 0; } }
+  /* posisi y pemain (pindah jalur halus) */
+  const targetY = laneY(player.lane);
+  const slowLane = obstacles.some(o => o.kind === 'gravy' && Math.abs(o.x - PX) < 60 && o.lane === player.lane) ? 0.5 : 1;
+  player.y += (targetY - player.y) * Math.min(1, dt * 14 * slowLane);
+  /* ---- petani ---- */
+  farmer.nextLunge -= effDt;
+  if (farmer.warn > 0) {
+    farmer.warn -= effDt;
+    if (farmer.warn <= 0) { farmer.lunge = 0.5; farmer.lungeT = 0.5; farmer.passed = false; }
+  } else if (farmer.nextLunge <= 0 && farmer.lunge <= 0) {
+    farmer.warn = 0.6;                       // telegraph: petani jongkok + "!"
+    farmer.nextLunge = Math.max(5, 12 - stage * 1.4);
+  }
+  if (farmer.lunge > 0) {
+    farmer.lunge -= effDt; farmer.lungeT = Math.max(0, farmer.lunge);
+    farmerGap = Math.max(0, farmerGap - 420 * effDt);   // menyerbu cepat: diam saja = ketangkap
+    if (!farmer.passed && farmerGap <= 26) {
+      farmer.passed = true;
+      if (player.lying) {
+        /* pura-pura panggang berhasil: petani lewat, lunge selesai */
+        farmer.lunge = 0; farmer.nextLunge = Math.max(5, 12 - stage * 1.4);
+        farmerGap = Math.min(170, farmerGap + 60);
+        addScore(150, PX, player.y - 60); addFloat(PX + 110, player.y - 110, 'TIDAK KETAHUAN!', '#7CFC00');
+        comboChain++; comboTimer = 4; combo = Math.min(5, 1 + Math.floor(comboChain / 3));
+        sfx('win');
+      }
+    }
+    if (farmer.lunge <= 0) { farmer.lunge = 0; }
+  } else {
+    farmerGap = Math.min(170, farmerGap + 6 * effDt);   // petani tertinggal sedikit demi sedikit
+  }
+  if (player.dash > 0) farmerGap = Math.min(170, farmerGap + 120 * effDt);  // dash = menjauh dari petani
+  farmer.x = Math.max(45, PX - farmerGap - 55);   // selalu kelihatan penuh di layar
+  /* berbaring saat lunge tapi bergerak (naik jalur / dash) = ketahuan; tahan ↓ itu sendiri wajib */
+  if (player.lying) {
+    player.lieT += effDt;
+    if (farmer.lunge > 0 && player.lieT > 0 && (keys['ArrowUp'] || keys['w'] || keys['W'] || keys[' '] || player.dash > 0)) {
+      farmerGap = 0; gameOver(true); return;
+    }
+    if (farmer.lunge <= 0 && farmer.warn <= 0 && player.lieT > 2.5) { /* kelamaan baring tanpa ancaman: bangun sendiri */ lieEnd(); }
+  }
+  if (farmerGap <= 0) { gameOver(true); return; }
+  /* ---- spawn ---- */
+  spawnT -= effDt;
+  if (spawnT <= 0) { spawnObstacle(); spawnT = Math.max(0.75, 1.8 - stage * 0.22); }
+  cornT -= effDt;
+  if (cornT <= 0) { spawnCorn(); cornT = rand(3.5, 6); }
+  powerT -= effDt;
+  if (powerT <= 0) { spawnPower(); powerT = rand(12, 15); }
+  /* ---- gerak dunia ---- */
+  for (const o of obstacles) {
+    o.x -= move * (o.kind === 'dog' && o.phase === 1 ? -0.4 : 1);
+    if (o.kind === 'knife') { o.spin += dt * 14; if (o.zig) o.y = laneY(o.lane) + Math.sin(t * 5 + o.x * 0.01) * 46; else o.y = laneY(o.lane); }
+    if (o.kind === 'pumpkin') { o.roll += dt * 8; o.y = laneY(o.lane) + Math.sin(t * 3) * 55; }
+    if (o.kind === 'oven') { o.flameT -= effDt; if (o.flameT <= 0) { o.flame = 1; o.flameT = rand(1.2, 2.5); } else if (o.flame > 0) o.flame -= effDt; }
+    if (o.kind === 'dog') {
+      if (o.phase === 0 && o.x < PX + 130) { o.phase = 1; o.turnT = 2; }
+      if (o.phase === 1) { o.turnT -= effDt; o.x += move * 1.4; if (o.turnT <= 0) o.phase = 2; }
+    }
+    /* near-miss: lewat tanpa kena */
+    if (!o.passed && o.x + (o.w || 50) < PX - 40) {
+      o.passed = true;
+      if (!player.lying) { addScore(50, PX, player.y - 50); addFloat(PX, player.y - 80, 'HAMPIR!', '#FFD34D'); comboChain++; comboTimer = 4; combo = Math.min(5, 1 + Math.floor(comboChain / 3)); sfx('near'); }
+    }
+  }
+  obstacles = obstacles.filter(o => o.x > -140);
+  for (const c of corns) {
+    c.x -= move;
+    if (player.magnet > 0 && Math.abs(c.x - PX) < 260) c.x += (PX - c.x) * dt * 6;
+    if (!c.got && Math.abs(c.x - PX) < 34 && c.lane === player.lane && !player.lying) {
+      c.got = true; addScore(25, c.x, laneY(c.lane) - 30); comboChain++; comboTimer = 4; combo = Math.min(5, 1 + Math.floor(comboChain / 3)); sfx('corn');
+    }
+  }
+  corns = corns.filter(c => c.x > -40 && !c.got);
+  for (const p of powers) {
+    p.x -= move;
+    if (!p.got && Math.abs(p.x - PX) < 36 && p.lane === player.lane && !player.lying) {
+      p.got = true; sfx('power');
+      if (p.kind === 'feather') { player.turbo = 2; player.invuln = Math.max(player.invuln, 2); addFloat(PX, player.y - 50, 'SAYAP TURBO!', '#FFD34D'); }
+      if (p.kind === 'cranberry') { player.slowmo = 3; addFloat(PX, player.y - 50, 'SLOW-MO!', '#E87AB8'); }
+      if (p.kind === 'helmet') { player.shield = true; addFloat(PX, player.y - 50, 'TOPI PANCI!', '#7FD4FF'); }
+      if (p.kind === 'magnet') { player.magnet = 5; addFloat(PX, player.y - 50, 'MAGNET JAGUNG!', '#FFC93C'); }
+    }
+  }
+  powers = powers.filter(p => p.x > -40 && !p.got);
+  /* ---- tabrakan ---- */
+  if (player.invuln <= 0 && player.dash <= 0) {
+    for (const o of obstacles) {
+      const oy = o.kind === 'knife' ? (o.y || laneY(o.lane)) : o.kind === 'pumpkin' ? (o.y || laneY(o.lane)) : laneY(o.lane);
+      const oh = o.kind === 'oven' ? 210 : o.kind === 'gravy' ? 30 : (o.h || 50);
+      const ox = o.x, ow = o.w || 50;
+      const overlapX = PX + 26 > ox - ow / 2 && PX - 26 < ox + ow / 2;
+      /* oven menempati jalurnya + jalur di bawahnya (atas oy-55, bawah oy+165): selalu ada 1 jalur aman */
+      const oTop = o.kind === 'oven' ? oy - 55 : oy - oh / 2;
+      const oBot = o.kind === 'oven' ? oy + 165 : oy + oh / 2;
+      const overlapY = player.lying ? (oBot > GROUND_Y - 40 && oTop < GROUND_Y + 10) : (player.y + 24 > oTop && player.y - 24 < oBot);
+      if (o.kind === 'gravy') continue;      // saus tidak damage
+      if (overlapX && overlapY) { hitPlayer(); break; }
+      if (o.kind === 'oven' && o.flame > 0 && PX + 26 > ox - 70 && PX - 26 < ox + 35 && player.y + 24 > oTop && player.y - 24 < oBot) { hitPlayer(); break; }
+    }
+  }
+  /* dash menembus rintangan */
+  if (player.dash > 0) {
+    for (const o of obstacles) {
+      if (!o.passed && Math.abs(o.x - PX) < 30 && o.lane === player.lane) { o.passed = true; addScore(75, PX, player.y - 50); }
+    }
+  }
+  /* partikel + teks melayang */
+  for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; p.life -= dt; }
+  parts = parts.filter(p => p.life > 0);
+  for (const f of floats) { f.y -= 34 * dt; f.life -= dt * 0.9; }
+  floats = floats.filter(f => f.life > 0);
+  shake = Math.max(0, shake - dt * 30);
+  flash = Math.max(0, flash - dt);
+  /* debu lari */
+  if (Math.random() < 0.35 && !player.lying) parts.push({ x: PX - 24, y: GROUND_Y - 2, vx: rand(-60, -10), vy: rand(-40, -5), life: 0.5, col: '#D9C7A7', r: 3 });
+  music(dt);
+}
+
+/* ---------- rendering ---------- */
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function circle(x, y, r) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); }
+function drawBackground() {
+  const scroll = dist * 10;
+  /* langit senja */
+  ctx.fillStyle = '#FF9E3D'; ctx.fillRect(0, 0, W, 470);
+  ctx.fillStyle = '#FFC93C'; circle(830, 80, 46);                       // matahari
+  ctx.fillStyle = 'rgba(255,246,232,0.9)';
+  for (let i = 0; i < 4; i++) { const cx = ((i * 260 - scroll * 0.15) % 1100 + 1100) % 1100 - 60; rr(cx, 52 + (i % 2) * 46, 120, 26, 13); ctx.fill(); }
+  /* bukit + silo jauh */
+  ctx.fillStyle = '#C97B2E';
+  ctx.beginPath(); ctx.moveTo(0, 470);
+  for (let x = 0; x <= W; x += 40) ctx.lineTo(x, 400 + Math.sin((x + scroll * 0.3) * 0.008) * 26);
+  ctx.lineTo(W, 470); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#A8661F';
+  for (let i = 0; i < 3; i++) { const sx = ((i * 420 - scroll * 0.3) % 1100 + 1100) % 1100 - 80; rr(sx, 330, 46, 140, 10); ctx.fill(); ctx.fillStyle = '#8A5A24'; ctx.beginPath(); ctx.arc(sx + 23, 330, 23, Math.PI, 0); ctx.fill(); ctx.fillStyle = '#A8661F'; }
+  /* pagar + labu dekat */
+  ctx.fillStyle = '#6B4423';
+  const fx = -(scroll * 0.7 % 120);
+  for (let x = fx; x < W; x += 120) { ctx.fillRect(x, 430, 10, 42); ctx.fillRect(x + 55, 430, 10, 42); }
+  ctx.fillRect(0, 438, W, 8); ctx.fillRect(0, 456, W, 8);
+  for (let i = 0; i < 5; i++) {
+    const px = ((i * 230 - scroll * 0.7) % 1100 + 1100) % 1100 - 40;
+    ctx.fillStyle = '#E8641B'; circle(px, 462, 16); circle(px - 10, 464, 11); circle(px + 10, 464, 11);
+    ctx.fillStyle = '#5C8A3A'; ctx.fillRect(px - 2, 442, 4, 8);
+  }
+  /* tanah + rumput */
+  ctx.fillStyle = '#7A4A21'; ctx.fillRect(0, 470, W, 130);
+  ctx.fillStyle = '#5C8A3A'; ctx.fillRect(0, 470, W, 14);
+  ctx.fillStyle = 'rgba(255,255,255,0.16)';
+  for (let i = 0; i < 3; i++) { const ly = LANES[i] + 62; for (let x = -(scroll % 90); x < W; x += 90) ctx.fillRect(x, ly, 44, 4); }
+}
+function drawTurkey(x, y) {
+  ctx.save(); ctx.translate(x, y);
+  if (player.lying) {
+    /* pura-pura panggang: piring perak + kalkun panggang */
+    ctx.fillStyle = '#C0C8D0'; ctx.beginPath(); ctx.ellipse(0, 12, 58, 14, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#222'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = '#B06A2A'; ctx.beginPath(); ctx.ellipse(0, 2, 44, 18, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#222'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = '#8B4513'; circle(-38, -2, 9); circle(38, -2, 9);       // paha
+    ctx.fillStyle = '#E94F2A'; circle(30, -14, 5);                          // apel
+    ctx.fillStyle = '#FFF'; circle(-14, -6, 3); circle(14, -6, 3);          // mata terpejam (titik)
+    ctx.restore(); return;
+  }
+  const sq = player.squash > 0 ? 1 + Math.sin(player.squash * Math.PI) * 0.12 : 1;
+  ctx.scale(1 / Math.sqrt(sq), sq);
+  const bob = Math.sin(t * 14) * (player.dash > 0 ? 4 : 2);
+  ctx.translate(0, bob);
+  /* ekor kipas */
+  ctx.fillStyle = '#6B3410';
+  for (let i = -3; i <= 3; i++) { ctx.save(); ctx.rotate(i * 0.28); rr(-6, -58, 12, 42, 6); ctx.fill(); ctx.restore(); }
+  ctx.fillStyle = '#E94F2A';
+  for (let i = -3; i <= 3; i++) { ctx.save(); ctx.rotate(i * 0.28); circle(0, -56, 4); ctx.restore(); }
+  /* badan */
+  ctx.fillStyle = '#8B4513'; ctx.beginPath(); ctx.ellipse(0, 0, 30, 34, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#222'; ctx.lineWidth = 3.5; ctx.stroke();
+  ctx.fillStyle = '#A8661F'; ctx.beginPath(); ctx.ellipse(-6, 6, 18, 20, 0, 0, Math.PI * 2); ctx.fill();
+  /* sayap */
+  ctx.fillStyle = '#6B3410'; ctx.beginPath(); ctx.ellipse(-4, -2, 16, 22, -0.5, 0, Math.PI * 2); ctx.fill();
+  /* kepala */
+  ctx.fillStyle = '#8B4513'; circle(20, -30, 16);
+  ctx.strokeStyle = '#222'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(20, -30, 16, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#E94F2A'; rr(14, -44, 12, 8, 4); ctx.fill();              // jengger
+  ctx.fillStyle = '#E94F2A'; ctx.beginPath(); ctx.ellipse(24, -16, 5, 9, 0.3, 0, Math.PI * 2); ctx.fill(); // wattle
+  ctx.fillStyle = '#FFC93C'; ctx.beginPath(); ctx.moveTo(34, -32); ctx.lineTo(46, -28); ctx.lineTo(34, -24); ctx.closePath(); ctx.fill(); // paruh
+  ctx.fillStyle = '#FFF'; circle(24, -34, 5); ctx.fillStyle = '#222'; circle(26, -34, 2.5); // mata
+  /* kaki kurus */
+  ctx.strokeStyle = '#FFC93C'; ctx.lineWidth = 4;
+  const step = Math.sin(t * 16) * 8;
+  ctx.beginPath(); ctx.moveTo(-8, 30); ctx.lineTo(-8 + step, 46); ctx.moveTo(8, 30); ctx.lineTo(8 - step, 46); ctx.stroke();
+  if (player.shield) { ctx.strokeStyle = '#7FD4FF'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(0, -6, 52, 0, Math.PI * 2); ctx.stroke(); }
+  if (player.invuln > 0 && Math.floor(t * 10) % 2 === 0) { ctx.globalAlpha = 0.35; }
+  ctx.restore();
+}
+function drawFarmer() {
+  const x = farmer.x, y = LANES[1] + 6;
+  const lunging = farmer.lunge > 0, warn = farmer.warn > 0;
+  ctx.save(); ctx.translate(x, y);
+  if (warn) { ctx.fillStyle = '#C1272D'; ctx.font = 'bold 44px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('!', 10, -92); }
+  /* badan overall biru */
+  ctx.fillStyle = '#2E5AAC'; rr(-22, -58, 44, 62, 10); ctx.fill();
+  ctx.strokeStyle = '#222'; ctx.lineWidth = 3.5; ctx.stroke();
+  ctx.fillStyle = '#F2C14E'; rr(-26, -62, 52, 14, 6); ctx.fill();           // sabuk
+  /* kepala + topi jerami */
+  ctx.fillStyle = '#F2C9A0'; circle(4, -72, 17);
+  ctx.fillStyle = '#F2C14E'; ctx.beginPath(); ctx.ellipse(4, -84, 30, 9, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#D9A83C'; rr(-8, -102, 24, 12, 4); ctx.fill();
+  /* alis marah + mata */
+  ctx.strokeStyle = '#222'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-6, -80); ctx.lineTo(2, -76); ctx.moveTo(14, -76); ctx.lineTo(8, -80); ctx.stroke();
+  ctx.fillStyle = '#222'; circle(0, -72, 2.5); circle(12, -72, 2.5);
+  /* tangan + garpu rumput */
+  ctx.strokeStyle = '#8A5A24'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(20, -40); ctx.lineTo(52, -70); ctx.stroke();
+  ctx.strokeStyle = '#C0C8D0'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(52, -70); ctx.lineTo(62, -86); ctx.moveTo(52, -70); ctx.lineTo(58, -88); ctx.moveTo(52, -70); ctx.lineTo(64, -82); ctx.stroke();
+  /* kaki */
+  ctx.strokeStyle = '#222'; ctx.lineWidth = 5;
+  const run = Math.sin(t * 18) * 10;
+  ctx.beginPath(); ctx.moveTo(-10, 4); ctx.lineTo(-10 + run, 22); ctx.moveTo(10, 4); ctx.lineTo(10 - run, 22); ctx.stroke();
+  if (lunging) { ctx.fillStyle = 'rgba(193,39,45,0.25)'; circle(10, -40, 46); }
+  ctx.restore();
+  /* label jarak petani */
+  ctx.fillStyle = '#FFF6E8'; ctx.font = 'bold 13px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('PETANI', x + 10, y + 44);
+}
+function drawObstacle(o) {
+  const y = o.kind === 'knife' ? (o.y || laneY(o.lane)) : o.kind === 'pumpkin' ? (o.y || laneY(o.lane)) : laneY(o.lane);
+  ctx.save();
+  if (o.kind === 'oven') {
+    const top = y - 55, h = 210;
+    ctx.fillStyle = '#222'; rr(o.x - 36, top, 72, h, 8); ctx.fill();
+    ctx.fillStyle = '#FF6B00'; rr(o.x - 26, top + 60, 52, 44, 6); ctx.fill();
+    ctx.fillStyle = '#FFC93C'; rr(o.x - 20, top + 68, 40, 28, 4); ctx.fill();
+    ctx.fillStyle = '#666'; rr(o.x - 26, top + 14, 52, 10, 4); ctx.fill();
+    if (o.flame > 0) { ctx.fillStyle = 'rgba(255,107,0,0.85)'; ctx.beginPath(); ctx.moveTo(o.x - 30, top + 104); ctx.lineTo(o.x - 70, top + 90); ctx.lineTo(o.x - 30, top + 118); ctx.closePath(); ctx.fill(); }
+    ctx.fillStyle = '#FFF'; ctx.font = 'bold 26px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('!', o.x, top - 12);
+    ctx.fillStyle = 'rgba(255,255,255,0.35)'; circle(o.x + 20, top - 30, 8); circle(o.x + 34, top - 52, 11);
+  } else if (o.kind === 'knife') {
+    ctx.translate(o.x, y); ctx.rotate(o.spin || 0);
+    ctx.fillStyle = '#C0C8D0'; ctx.beginPath(); ctx.moveTo(-32, 0); ctx.lineTo(20, -9); ctx.lineTo(32, 0); ctx.lineTo(20, 9); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = '#222'; ctx.lineWidth = 2.5; ctx.stroke();
+    ctx.fillStyle = '#8A5A24'; rr(-44, -6, 16, 12, 4); ctx.fill();
+    ctx.strokeStyle = '#FFF'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(-20, -4); ctx.lineTo(14, -4); ctx.stroke();
+  } else if (o.kind === 'pumpkin') {
+    ctx.translate(o.x, y); ctx.rotate(o.roll || 0);
+    ctx.fillStyle = '#E8641B'; circle(0, 0, 26); ctx.fillStyle = '#C94F12'; circle(-9, 0, 22); circle(9, 0, 22);
+    ctx.fillStyle = '#222'; circle(-8, -6, 3); circle(8, -6, 3);
+    ctx.strokeStyle = '#222'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(0, 4, 10, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+    ctx.fillStyle = '#5C8A3A'; ctx.fillRect(-2, -34, 4, 10);
+  } else if (o.kind === 'gravy') {
+    ctx.fillStyle = '#6B4423'; ctx.beginPath(); ctx.ellipse(o.x, y + 22, 58, 12, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#8A5A24'; ctx.beginPath(); ctx.ellipse(o.x, y + 20, 44, 8, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#FFF6E8'; ctx.font = 'bold 13px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('GRAVY!', o.x, y - 6);
+  } else if (o.kind === 'dog') {
+    ctx.translate(o.x, y);
+    ctx.fillStyle = '#7A4A21'; rr(-40, -22, 80, 40, 14); ctx.fill();
+    ctx.strokeStyle = '#222'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = '#7A4A21'; circle(42, -24, 16); ctx.fillStyle = '#5C3317'; circle(52, -26, 8);
+    ctx.fillStyle = '#222'; circle(46, -28, 2.5);
+    ctx.fillStyle = '#E94F2A'; ctx.beginPath(); ctx.moveTo(56, -18); ctx.lineTo(64, -14); ctx.lineTo(56, -12); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#7A4A21'; ctx.beginPath(); ctx.moveTo(-38, -16); ctx.lineTo(-52, -30); ctx.lineTo(-44, -10); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = '#7A4A21'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(-24, 16); ctx.lineTo(-24, 30); ctx.moveTo(24, 16); ctx.lineTo(24, 30); ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawItems() {
+  for (const c of corns) {
+    ctx.fillStyle = '#FFC93C'; ctx.beginPath(); ctx.ellipse(c.x, laneY(c.lane), 12, 16, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#B8860B'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = '#E8A90C'; circle(c.x - 4, laneY(c.lane) - 5, 2); circle(c.x + 4, laneY(c.lane) + 2, 2);
+  }
+  for (const p of powers) {
+    const y = laneY(p.lane);
+    const col = p.kind === 'feather' ? '#FFD34D' : p.kind === 'cranberry' ? '#E87AB8' : p.kind === 'helmet' ? '#7FD4FF' : '#FFC93C';
+    ctx.fillStyle = col; circle(p.x, y, 20); ctx.strokeStyle = '#222'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(p.x, y, 20, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#1F130B'; ctx.font = 'bold 20px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(p.kind === 'feather' ? '»' : p.kind === 'cranberry' ? '◉' : p.kind === 'helmet' ? '⛑' : '🧲', p.x, y + 7);
+  }
+}
+function panel(x, y, w, h) { ctx.fillStyle = '#1F130B'; rr(x, y, w, h, 10); ctx.fill(); ctx.strokeStyle = '#FFC93C'; ctx.lineWidth = 2.5; ctx.stroke(); }
+function drawHUD() {
+  panel(16, 12, 250, 56); panel(282, 12, 250, 56); panel(548, 12, 210, 56); panel(774, 12, 170, 56);
+  ctx.fillStyle = '#FFC93C'; ctx.font = 'bold 13px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('SKOR', 30, 30); ctx.fillText('JARAK', 296, 30); ctx.fillText('PETANI', 562, 30); ctx.fillText('KOMBO', 788, 30);
+  ctx.fillStyle = '#FFF6E8'; ctx.font = 'bold 24px sans-serif';
+  ctx.fillText(String(score), 30, 56);
+  ctx.fillText(Math.floor(dist) + ' m', 296, 56);
+  ctx.fillText('x' + combo, 788, 56);
+  /* bar jarak petani */
+  const gw = 180, frac = farmerGap / 170;
+  ctx.fillStyle = '#3A2A1A'; rr(562, 38, gw, 16, 8); ctx.fill();
+  ctx.fillStyle = frac > 0.5 ? '#7CFC00' : frac > 0.25 ? '#FFC93C' : '#C1272D';
+  if (frac > 0.02) { rr(562, 38, gw * frac, 16, 8); ctx.fill(); }
+  if (player.shield) { ctx.fillStyle = '#7FD4FF'; ctx.font = 'bold 13px sans-serif'; ctx.fillText('SHIELD', 562, 30); }
+  if (player.lying) { ctx.fillStyle = '#FFF6E8'; ctx.font = 'bold 22px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('JANGAN BERGERAK!', W / 2, 110); }
+  if (farmer.warn > 0) { ctx.fillStyle = '#C1272D'; ctx.font = 'bold 30px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('PETANI MENYERBU!', W / 2, 150); }
+  ctx.fillStyle = 'rgba(255,246,232,0.75)'; ctx.font = '13px sans-serif'; ctx.textAlign = 'right';
+  ctx.fillText('P jeda · M suara · R ulang', W - 16, H - 12);
+  if (muted) { ctx.fillStyle = '#FFC93C'; ctx.textAlign = 'left'; ctx.fillText('SUARA MATI', 16, H - 12); }
+}
+function drawTitle() {
+  ctx.fillStyle = 'rgba(31,19,11,0.45)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#FFC93C'; ctx.font = 'bold 84px sans-serif';
+  ctx.fillText('ROAST OR RUN!', W / 2, 190);
+  ctx.strokeStyle = '#222'; ctx.lineWidth = 2;
+  ctx.fillStyle = '#FFF6E8'; ctx.font = 'bold 26px sans-serif';
+  ctx.fillText('Pura-pura panggang. Jangan sampai ketahuan.', W / 2, 232);
+  ctx.fillStyle = '#FFF6E8'; ctx.font = '20px sans-serif';
+  ctx.fillText('↑ ↓ / W S — pindah jalur (ketuk ↓ = turun)      SPASI — dash', W / 2, 300);
+  ctx.fillText('TAHAN ↓ / S — pura-pura jadi kalkun panggang', W / 2, 330);
+  ctx.fillText('Kumpulin jagung · hindari oven & pisau · kabur 1000 m!', W / 2, 360);
+  ctx.fillStyle = '#FFC93C'; ctx.font = 'bold 28px sans-serif';
+  ctx.fillText('▶  TEKAN SPASI / KLIK UNTUK MULAI LARI', W / 2, 440);
+  if (best > 0) { ctx.fillStyle = '#FFF6E8'; ctx.font = '20px sans-serif'; ctx.fillText('Skor terbaik: ' + best, W / 2, 480); }
+}
+function drawOver() {
+  ctx.fillStyle = 'rgba(31,19,11,0.6)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  const caught = farmerGap <= 0;
+  ctx.fillStyle = caught ? '#C1272D' : '#7CFC00'; ctx.font = 'bold 64px sans-serif';
+  ctx.fillText(caught ? 'KETANGKAP!' : 'LOLOS!', W / 2, 200);
+  ctx.fillStyle = '#FFF6E8'; ctx.font = '24px sans-serif';
+  ctx.fillText(caught ? 'Petani berhasil menangkapmu. Besok jadi makan malam.' : 'Kamu kabur 1000 m! Petani menyerah.', W / 2, 244);
+  ctx.font = 'bold 30px sans-serif';
+  ctx.fillText('Skor: ' + score + '   ·   Jarak: ' + Math.floor(dist) + ' m   ·   Terbaik: ' + best, W / 2, 310);
+  ctx.fillStyle = '#FFC93C'; ctx.font = 'bold 26px sans-serif';
+  ctx.fillText('Tekan R / SPASI untuk lari lagi', W / 2, 380);
+}
+function render() {
+  ctx.save();
+  if (shake > 0) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+  drawBackground();
+  /* garis jalur */
+  ctx.strokeStyle = 'rgba(255,246,232,0.25)'; ctx.lineWidth = 3; ctx.setLineDash([14, 18]);
+  for (let i = 0; i < 2; i++) { ctx.beginPath(); ctx.moveTo(0, LANES[i] + 55); ctx.lineTo(W, LANES[i] + 55); ctx.stroke(); }
+  ctx.setLineDash([]);
+  drawItems();
+  for (const o of obstacles) drawObstacle(o);
+  drawFarmer();
+  drawTurkey(PX, player.y);
+  for (const p of parts) { ctx.globalAlpha = Math.max(0, p.life); ctx.fillStyle = p.col; circle(p.x, p.y, p.r); }
+  ctx.globalAlpha = 1;
+  for (const f of floats) { ctx.globalAlpha = Math.max(0, f.life); ctx.fillStyle = f.col; ctx.font = 'bold 22px sans-serif'; ctx.textAlign = 'center'; ctx.fillText(f.txt, f.x, f.y); }
+  ctx.globalAlpha = 1;
+  if (state === 'playing' || state === 'over') drawHUD();
+  if (state === 'title') drawTitle();
+  if (state === 'over') drawOver();
+  if (paused && state === 'playing') { ctx.fillStyle = 'rgba(31,19,11,0.55)'; ctx.fillRect(0, 0, W, H); ctx.fillStyle = '#FFF6E8'; ctx.font = 'bold 48px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('JEDA — tekan P', W / 2, H / 2); }
+  if (flash > 0) { ctx.fillStyle = 'rgba(193,39,45,' + flash.toFixed(2) + ')'; ctx.fillRect(0, 0, W, H); }
+  ctx.restore();
+}
+/* ---------- main loop ---------- */
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.033, (now - last) / 1000); last = now;
+  if (state === 'title') { t += dt; }
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
